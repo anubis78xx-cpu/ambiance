@@ -1,6 +1,6 @@
 """Builds dist/Ambiance-<version>.exe (single file) with PyInstaller, then installs it.
 
-Uses the StreamHub build venv (pywebview + PyInstaller + Pillow + mutagen + imageio-ffmpeg):
+Uses the StreamHub build venv (pywebview + PyInstaller + Pillow + mutagen + imageio-ffmpeg + pystray):
     & "$env:LOCALAPPDATA\\StreamHub-build\\venv\\Scripts\\python.exe" musique\\build_exe.py
 
 Install = copy to %LOCALAPPDATA%\\Programs\\Ambiance (Ambiance.exe + ffmpeg.exe next to it, kept out of the
@@ -106,7 +106,9 @@ def main():
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
         "--name", name, "--icon", icon,
         "--add-data", f"{os.path.join(HERE, 'ui.html')}{os.pathsep}.",
+        "--add-data", f"{icon}{os.pathsep}.",
         "--collect-submodules", "mutagen",
+        "--hidden-import", "pystray._win32",
         "--exclude-module", "imageio_ffmpeg",
         "--paths", HERE,
         "--distpath", os.path.join(HERE, "dist"),
@@ -118,6 +120,21 @@ def main():
 
     os.makedirs(INSTALL, exist_ok=True)
     installed = os.path.join(INSTALL, "Ambiance.exe")
+    # Ambiance may be running (in the tray now): Windows lets a running exe be renamed, not replaced,
+    # so the old files step aside and the new version starts next time.
+    for f in ("Ambiance.exe", "ffmpeg.exe"):
+        p = os.path.join(INSTALL, f)
+        old = p[:-4] + "-ancien.exe"
+        try:
+            if os.path.exists(old):
+                os.remove(old)
+        except OSError:
+            pass
+        try:
+            if os.path.exists(p):
+                os.replace(p, old)
+        except OSError:
+            pass
     shutil.copy2(exe, installed)
     shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), os.path.join(INSTALL, "ffmpeg.exe"))
     shutil.copy2(icon, os.path.join(INSTALL, "ambiance.ico"))

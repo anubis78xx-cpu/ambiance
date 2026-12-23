@@ -5,7 +5,11 @@ Plays every common audio format at full quality:
 - the others (ALAC, APE, WavPack, WMA, AIFF, DSD dsf/dff, TTA, TAK, Musepack, AC3/DTS, trackers...) are
   decoded by ffmpeg into a lossless FLAC cache (24 bit when the source is above 16 bit), so nothing is lost.
 
-Run:  python app.py [files or folders...]      (needs pywebview, mutagen, imageio-ffmpeg)
+Closing the window keeps the music playing: the player goes to the tray (notification area, bottom
+right of the taskbar); "Quitter" in the tray menu really closes it. "Mini lecteur" shrinks the window to the
+player bar alone, always on top, and any small window shows the compact layout.
+
+Run:  python app.py [files or folders...]      (needs pywebview, mutagen, imageio-ffmpeg, pystray)
 Data: %LOCALAPPDATA%\\Ambiance (state, conversion cache)
 """
 import base64
@@ -36,7 +40,7 @@ try:
 except ImportError:  # metadata is optional, playback still works
     mutagen = None
 
-VERSION = "2.7"
+VERSION = "3.2"
 APP = "Ambiance"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUNDLE = getattr(sys, "_MEIPASS", HERE)
@@ -410,19 +414,26 @@ def wallpaper_palette():
 
 
 def scan(paths):
-    files = []
+    """Audio files of the given files and folders, in folder order: each folder's subfolders
+    first, then its own tracks (disc and track number, then name), like the Explorer. Each
+    track gets "group": its folder path from the folder that was added (for the list headings)."""
+    files, groups = [], {}
     for p in paths:
         if not p:
             continue
         p = os.path.abspath(p)
         if os.path.isdir(p):
+            base = os.path.dirname(p.rstrip("\\/")) or p
             for root, dirs, names in os.walk(p):
                 dirs.sort(key=str.lower)
                 for n in sorted(names, key=str.lower):
                     if os.path.splitext(n)[1].lower() in AUDIO_EXT:
-                        files.append(os.path.join(root, n))
+                        f = os.path.join(root, n)
+                        files.append(f)
+                        groups.setdefault(os.path.normcase(f), os.path.relpath(root, base))
         elif os.path.isfile(p):
             files.append(p)
+            groups.setdefault(os.path.normcase(p), os.path.basename(os.path.dirname(p)) or p)
     seen, unique = set(), []
     for f in files:
         k = os.path.normcase(f)
@@ -431,9 +442,15 @@ def scan(paths):
             unique.append(f)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         infos = list(pool.map(probe, unique))
-    order = {f: i for i, f in enumerate(unique)}
-    infos.sort(key=lambda t: (os.path.dirname(t["path"]).lower(), t["disc"] or 1,
-                              t["track"] or 10 ** 6, order[t["path"]]))
+    for t in infos:
+        t["group"] = groups.get(os.path.normcase(t["path"]), "")
+
+    def key(t):
+        parts = [x.lower() for x in t["group"].replace("/", "\\").split("\\") if x and x != "."]
+        # (0, folder) sorts before (1, track): the subfolders come before the folder's own tracks
+        return [(0, x, 0, 0, "") for x in parts] + [(1, "", t["disc"] or 1, t["track"] or 10 ** 6,
+                                                      os.path.basename(t["path"]).lower())]
+    infos.sort(key=key)
     return infos
 
 
@@ -539,13 +556,26 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if parts == [TOKEN, "ctl"]:  # remote control: play, pause, next, prev, volume, now
             body = json.loads(self.rfile.read(n) or b"{}")
-            win = MAIN.get("win")
-            try:
-                res = win.evaluate_js("window.remoteCtl ? window.remoteCtl(%s, %s) : null"
-                                      % (json.dumps(str(body.get("cmd") or "now")), json.dumps(body.get("value"))))
-            except Exception as e:  # noqa: BLE001 - window not ready yet
-                res = {"error": str(e)}
+            res = page(str(body.get("cmd") or "now"), body.get("value"))
             return self._send(200, json.dumps(res or {}).encode(), "application/json")
+        if parts == [TOKEN, "say"]:  # a voice (WAV) through the music's own speakers, music lowered
+            import io
+            import wave
+            import numpy as np
+            try:
+                w = wave.open(io.BytesIO(self.rfile.read(n)))
+                a = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+                if w.getnchannels() > 1:
+                    a = a.reshape(-1, w.getnchannels()).mean(axis=1)
+                ok = bool(MAIN.get("engine")) and MAIN["engine"].say(a, w.getframerate())
+            except Exception as exc:  # noqa: BLE001
+                return self._send(200, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return self._send(200, json.dumps({"ok": ok}).encode(), "application/json")
+        if parts == [TOKEN, "duck"]:  # music level while a voice assistant listens or talks: {"level": 0.25}, 1 = back
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if MAIN.get("engine"):
+                MAIN["engine"].set_duck(body.get("level", 1.0))
+            return self._send(200, b'{"ok": true}', "application/json")
         if parts != [TOKEN, "open"]:
             return self._send(404)
         paths = json.loads(self.rfile.read(n) or b"[]")
@@ -557,12 +587,338 @@ def push_paths(paths, play):
     infos = scan(paths)
     win = MAIN.get("win")
     if win and infos:
-        win.evaluate_js(f"window.addFromPython && window.addFromPython({json.dumps(infos)}, {json.dumps(play)})")
+        with UI_LOCK:
+            win.evaluate_js(f"window.addFromPython && window.addFromPython({json.dumps(infos)}, {json.dumps(play)})")
+    if win and (infos or not paths):
+        show_window()
+
+
+# ----------------------------------------------------------------------------------------------
+# Window: tray icon, close to tray, mini player
+# ----------------------------------------------------------------------------------------------
+MINI_SIZE = (520, 132)
+
+
+def show_window():
+    win = MAIN.get("win")
+    if not win:
+        return
+    import ctypes
+    h = form_hwnd()   # straight to Windows, never waiting for the window's thread (see set_mini)
+    if h:
+        u = ctypes.windll.user32
+        u.ShowWindowAsync(h, 9 if u.IsIconic(h) else 5)   # SW_RESTORE / SW_SHOW
+        u.SetForegroundWindow(h)
+        return
+    try:
+        win.show()
+    except Exception:
+        pass
+
+
+def form_hwnd():
+    """Handle of the player window, found through Windows (never through the window's own thread)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = MAIN.get("hwnd")
+    if h and u.IsWindow(h):
+        return h
+    found, me = [], os.getpid()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == me:
+            cls = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd, cls, 64)
+            if cls.value.startswith("WindowsForms"):
+                found.append(hwnd)
+                return False
+        return True
+    u.EnumWindows(each, 0)
+    MAIN["hwnd"] = found[0] if found else None
+    return MAIN["hwnd"]
+
+
+def work_area():
+    """Primary screen work area (without the taskbar), in screen pixels."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)
+        return r.left, r.top, r.right, r.bottom
+    except Exception:
+        return 0, 0, 1920, 1040
+
+
+def set_mini(on):
+    """Small always-on-top player in the bottom right corner, or back to the previous size.
+
+    One SetWindowPos with SWP_ASYNCWINDOWPOS: Windows hands the move to the window's thread and returns at
+    once. pywebview's resize / move / on_top waited for that thread, and when it was busy answering the page
+    at the same moment, both waited for each other: the whole player froze (2026-12-19)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = form_hwnd()
+    if not h or (on and MAIN.get("mini")):
+        return bool(h)
+    scale = u.GetDpiForSystem() / 96
+    left, top, right, bottom = work_area()
+    if on:
+        if FS["on"]:   # straight from full screen: leave it, the big size is the saved one
+            set_fullscreen(False)
+            MAIN["geom"] = FS["rect"]
+            time.sleep(0.2)   # let the window leave full screen before it shrinks
+        elif u.IsZoomed(h):   # maximised: shrink from the normal size, and leave the maximised state
+            class WINDOWPLACEMENT(ctypes.Structure):
+                _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                            ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                            ("rcNormalPosition", wintypes.RECT)]
+            wp = WINDOWPLACEMENT(length=ctypes.sizeof(WINDOWPLACEMENT))
+            u.GetWindowPlacement(h, ctypes.byref(wp))
+            n = wp.rcNormalPosition
+            MAIN["geom"] = (n.left, n.top, n.right - n.left, n.bottom - n.top)
+            u.ShowWindowAsync(h, 4)   # SW_SHOWNOACTIVATE: out of the maximised state
+            time.sleep(0.15)
+        else:
+            r = wintypes.RECT()
+            u.GetWindowRect(h, ctypes.byref(r))
+            MAIN["geom"] = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        MAIN["mini"] = True
+        w, hh = int(MINI_SIZE[0] * scale), int(MINI_SIZE[1] * scale)
+        x, y, after = right - w - int(16 * scale), bottom - hh - int(16 * scale), -1   # HWND_TOPMOST
+    else:
+        was_mini = MAIN.get("mini")
+        MAIN["mini"] = False
+        x, y, w, hh = (MAIN.get("geom") if was_mini else None) or (left, top, int(1280 * scale), int(800 * scale))
+        if w <= (MINI_SIZE[0] + 40) * scale:
+            w, hh = int(1280 * scale), int(800 * scale)
+        w, hh = min(w, right - left), min(hh, bottom - top)
+        x, y, after = max(left, min(x, right - w)), max(top, min(y, bottom - hh)), -2   # HWND_NOTOPMOST
+    SWP_NOACTIVATE, SWP_ASYNCWINDOWPOS = 0x0010, 0x4000
+    u.SetWindowPos(h, wintypes.HWND(after), int(x), int(y), int(w), int(hh), SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
+    return True
+
+
+FS = {"on": False}   # full screen: saved style, place and maximised state of the window
+
+
+def on_ui_thread(fn):
+    """Runs fn on the window's own thread without waiting for it (BeginInvoke): Win32 calls made
+    there take effect at once, and the caller never waits on a busy window (see set_mini)."""
+    try:
+        from System import Action
+        from webview.platforms.winforms import BrowserView
+        form = BrowserView.instances[MAIN["win"].uid]
+        form.BeginInvoke(Action(fn))
+        return True
+    except Exception:
+        return False
+
+
+def set_fullscreen(on):
+    """Full screen through Windows (not pywebview): leaving it puts the window back exactly as it was,
+    maximised or at its size, and never at the mini player's size. Runs on the window's thread."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = form_hwnd()
+    if not h or on == FS["on"]:
+        return bool(h)
+    GWL_STYLE, WS_CAPTION, WS_THICKFRAME = -16, 0x00C00000, 0x00040000
+    SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_ASYNCWINDOWPOS = 0x0010, 0x0020, 0x4000
+    scale = u.GetDpiForSystem() / 96
+
+    class WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                    ("rcNormalPosition", wintypes.RECT)]
+    if on:
+        if MAIN.get("mini"):   # from the mini player: come back to the big window afterwards
+            rect = MAIN.get("geom")
+            MAIN["mini"] = False
+            zoomed = False
+        else:
+            wp = WINDOWPLACEMENT(length=ctypes.sizeof(WINDOWPLACEMENT))
+            u.GetWindowPlacement(h, ctypes.byref(wp))
+            n = wp.rcNormalPosition
+            rect = (n.left, n.top, n.right - n.left, n.bottom - n.top)
+            zoomed = bool(u.IsZoomed(h))
+            if not zoomed:
+                r = wintypes.RECT()
+                u.GetWindowRect(h, ctypes.byref(r))
+                rect = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        if not rect or rect[2] <= (MINI_SIZE[0] + 40) * scale:   # never back to a mini-sized window
+            left, top, right, bottom = work_area()
+            w, hh = int(1280 * scale), int(800 * scale)
+            rect = (left + (right - left - w) // 2, top + (bottom - top - hh) // 2, w, hh)
+        style = u.GetWindowLongW(h, GWL_STYLE)
+        FS.update(on=True, style=style, rect=rect, zoomed=zoomed)
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        mon = ctypes.c_void_p(u.MonitorFromWindow(h, 2))
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+        mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        u.GetMonitorInfoW(mon, ctypes.byref(mi))
+        m = mi.rcMonitor
+        box = (m.left, m.top, m.right - m.left, m.bottom - m.top)
+
+        def go():
+            if zoomed:
+                u.ShowWindow(h, 9)   # SW_RESTORE first, or Windows keeps the maximised frame
+            u.SetWindowLongW(h, GWL_STYLE, style & ~(WS_CAPTION | WS_THICKFRAME))
+            u.SetWindowPos(h, wintypes.HWND(-2), *box, SWP_FRAMECHANGED)
+    else:
+        FS["on"] = False
+        x, y, w, hh = (int(v) for v in FS["rect"])
+        style, zoomed = FS["style"], FS.get("zoomed")
+
+        def go():
+            u.SetWindowLongW(h, GWL_STYLE, style)
+            u.SetWindowPos(h, wintypes.HWND(-2), x, y, w, hh, SWP_FRAMECHANGED)
+            if zoomed:   # Windows may still think it is maximised: restore first, then maximise for real
+                u.ShowWindow(h, 9)
+                u.ShowWindow(h, 3)
+    if not on_ui_thread(go):
+        go()
+    return True
+
+
+UI_LOCK = threading.RLock()   # one window operation at a time: evaluate_js and resize together freeze WebView2
+
+
+def page(cmd, value=None):
+    """Runs one of the page's own buttons (play, pause, toggle, next, prev, volume). "now" is answered from
+    the state the page reports every second, without touching the window."""
+    if cmd == "now" and MAIN.get("now"):
+        return dict(MAIN["now"])
+    win = MAIN.get("win")
+    try:
+        with UI_LOCK:
+            return win.evaluate_js("window.remoteCtl ? window.remoteCtl(%s, %s) : null"
+                                   % (json.dumps(cmd), json.dumps(value))) or {}
+    except Exception as e:  # noqa: BLE001 - window not ready yet
+        return {"error": str(e)}
+
+
+def tray_image():
+    from PIL import Image, ImageDraw
+    for folder in (BUNDLE, EXE_DIR, os.path.join(os.environ.get("LOCALAPPDATA", ""), "Ambiance-build")):
+        p = os.path.join(folder, "ambiance.ico")
+        if os.path.isfile(p):
+            try:
+                return Image.open(p)
+            except Exception:
+                pass
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), 14, fill=(106, 92, 255))
+    for i, hgt in enumerate((14, 30, 40, 24, 16)):
+        x = 12 + i * 9
+        d.rounded_rectangle((x, 32 - hgt / 2, x + 5, 32 + hgt / 2), 3, fill="white")
+    return img
+
+
+def start_tray():
+    try:
+        import pystray
+    except ImportError:
+        return None
+    item, Menu = pystray.MenuItem, pystray.Menu
+
+    def mini(_i, _it):
+        show_window()
         try:
-            win.restore()
-            win.show()
+            with UI_LOCK:
+                MAIN["win"].evaluate_js("window.setMini && window.setMini(true)")
         except Exception:
             pass
+
+    menu = Menu(
+        item("Afficher Ambiance", lambda i, it: show_window(), default=True),
+        item("Mini lecteur", mini),
+        Menu.SEPARATOR,
+        item("Lecture / pause", lambda i, it: page("toggle")),
+        item("Suivant", lambda i, it: page("next")),
+        item("Précédent", lambda i, it: page("prev")),
+        Menu.SEPARATOR,
+        item("Quitter", lambda i, it: quit_app()),
+    )
+    icon = pystray.Icon(APP, tray_image(), APP, menu)
+    threading.Thread(target=icon.run, daemon=True).start()
+    MAIN["tray"] = icon
+
+    def tooltip():
+        last = None
+        while not MAIN.get("quit"):
+            time.sleep(3)
+            r = MAIN.get("now") or {}
+            t = (r.get("title") or "").strip()
+            text = APP if not t else f"{APP} : {t}" + (f" - {r['artist']}" if r.get("artist") else "")
+            if not r.get("playing") and t:
+                text += " (pause)"
+            text = text[:120]
+            if text != last:
+                last = text
+                try:
+                    icon.title = text
+                except Exception:
+                    pass
+    threading.Thread(target=tooltip, daemon=True).start()
+    return icon
+
+
+def on_closing():
+    """The close button hides the player in the tray; the music keeps playing."""
+    if MAIN.get("quit") or not MAIN.get("tray"):
+        return True
+    threading.Thread(target=MAIN["win"].hide, daemon=True).start()
+    if not MAIN.get("told"):
+        MAIN["told"] = True
+        try:
+            MAIN["tray"].notify("La musique continue. Clic sur l'icône pour revenir, clic droit > Quitter pour fermer.",
+                                APP)
+        except Exception:
+            pass
+    return False
+
+
+def quit_app():
+    MAIN["quit"] = True
+    try:
+        MAIN["tray"].stop()
+    except Exception:
+        pass
+    try:
+        MAIN["win"].destroy()
+    except Exception:
+        pass
+
+
+def patch_shutdown():
+    """Windows shutdown, log off or Task Manager must really close the player (never block them)."""
+    try:
+        from webview.platforms import winforms as wf
+        form = wf.BrowserView.BrowserForm
+        orig = form.on_closing
+        if getattr(orig, "_ambiance", False):
+            return
+
+        def on_closing(self, sender, args):
+            MAIN["form"] = self
+            if str(args.CloseReason) != "UserClosing":
+                MAIN["quit"] = True
+            return orig(self, sender, args)
+        on_closing._ambiance = True
+        form.on_closing = on_closing
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------------------------------------
@@ -660,8 +1016,14 @@ class Api:
     def add_paths(self, paths):
         return scan(paths)
 
-    def fullscreen(self):
-        MAIN["win"].toggle_fullscreen()
+    def fullscreen(self, on=None):
+        return set_fullscreen(not FS["on"] if on is None else bool(on))
+
+    def mini(self, on):
+        return set_mini(on)
+
+    def report(self, now):
+        MAIN["now"] = now or {}
         return True
 
     def reveal(self, tid):
@@ -710,6 +1072,13 @@ def forward_to_running(paths):
 
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
+    try:   # above normal: the music keeps its turn when the desktop is busy (moving windows)
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p   # 64-bit handle: the default int cuts it (error 6)
+        k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x8000)
+    except Exception:
+        pass
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if forward_to_running(args):
         return
@@ -727,9 +1096,17 @@ def main():
     with open(INSTANCE_FILE, "w", encoding="utf-8") as fh:
         json.dump({"port": port, "token": TOKEN, "pid": os.getpid()}, fh)
     MAIN["win"] = webview.create_window(APP, f"http://127.0.0.1:{port}/{TOKEN}/", js_api=Api(),
-                                        width=1280, height=800, min_size=(760, 520),
+                                        width=1280, height=800, min_size=(360, 120),
                                         background_color="#05060a", text_select=False)
+    MAIN["win"].events.closing += on_closing
+    patch_shutdown()
+    start_tray()
     webview.start(bind, MAIN["win"], private_mode=False, storage_path=os.path.join(DATA_DIR, "navigateur"))
+    MAIN["quit"] = True
+    try:
+        MAIN["tray"].stop()
+    except Exception:
+        pass
     if MAIN.get("engine"):
         MAIN["engine"].stop()
     try:

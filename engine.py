@@ -23,6 +23,7 @@ BUFFER_SECONDS = 2.0
 RESAMPLE = "filter_size=256:phase_shift=12:cutoff=0.97:linear_interp=1"
 FAMILIES = {44100: (44100, 88200, 176400, 352800), 48000: (48000, 96000, 192000, 384000)}
 DTYPES = {"int16": ("s16le", 2), "int24": ("s32le", 3), "int32": ("s32le", 4), "float32": ("f32le", 4)}
+VOICE_DUCK = 0.25                    # music level while a voice talks over it
 FULL = {"int16": 32767.0, "int24": 8388607.0, "int32": 2147483647.0, "float32": 1.0}
 
 
@@ -88,11 +89,37 @@ def devices():
     return out
 
 
+OUT_LATENCY = 0.25
+BOOST = {"mmcss": False}
+
+
+def boost_audio_thread():
+    """The thread that feeds the sound card gets Windows' "Pro Audio" scheduling (MMCSS) and a time-critical
+    priority, like music players do: moving windows or a busy screen no longer delays it into a gap."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        task = wintypes.DWORD(0)
+        avrt = ctypes.WinDLL("avrt")
+        avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+        h = avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task))
+        if h:
+            avrt.AvSetMmThreadPriority(wintypes.HANDLE(h), 2)
+        BOOST["mmcss"] = bool(h)   # AVRT_PRIORITY_HIGH
+        k = ctypes.windll.kernel32
+        k.GetCurrentThread.restype = ctypes.c_void_p             # 64-bit handle, never cut to an int
+        k.SetThreadPriority(ctypes.c_void_p(k.GetCurrentThread()), 15)   # THREAD_PRIORITY_TIME_CRITICAL
+    except Exception:
+        pass
+
+
 class Engine:
     def __init__(self, ffmpeg):
         self.ffmpeg = ffmpeg
         self.device = None            # None = Windows default output
         self.exclusive = True
+        self._tls = threading.local()
+        self.underruns = 0
         self.gain = 1.0               # player volume (slider)
         self.win_gain = 1.0           # Windows volume of the output, applied by us in exclusive mode
         self.win_db = 0.0
@@ -119,6 +146,12 @@ class Engine:
         self.viz_pos = 0
         self.spec = None
         self.last_out_time = 0.0
+        # A voice talking over the music: the music goes down (duck) and the voice is mixed in, so it comes
+        # out of the same speakers even in exclusive mode, where no other app can play
+        self.duck = 1.0               # music level asked from outside (1 = normal)
+        self.voice = None             # float32 mono at the output rate, or None
+        self.voice_pos = 0
+        self.voice_done = threading.Event()
 
     # ---------------------------------------------------------------- format decisions
     def _device_index(self):
@@ -253,6 +286,11 @@ class Engine:
 
     # ---------------------------------------------------------------- output
     def _callback(self, out, frames, t, status):
+        if not getattr(self._tls, "boosted", False):
+            self._tls.boosted = True
+            boost_audio_thread()
+        if status.output_underflow:
+            self.underruns += 1      # a gap in the sound: the card got nothing in time
         cfg = self.cfg
         fb = cfg["ch"] * DTYPES[cfg["dtype"]][1]
         need = frames * fb
@@ -266,15 +304,30 @@ class Engine:
             else:
                 x = np.frombuffer(data, dtype=dt)
             src = x
-            g = self.gain * (self.win_gain if cfg["exclusive"] else 1.0)
+            voice = self.voice
+            duck = self.duck if voice is None else min(self.duck, VOICE_DUCK)
+            g = self.gain * (self.win_gain if cfg["exclusive"] else 1.0) * duck
             g0, self._g_last = self._g_last, g
-            if g != 1.0 or g0 != 1.0:
+            if g != 1.0 or g0 != 1.0 or voice is not None:
                 full = FULL[dt]
                 if g0 != g:      # ramp over the block: no click when the volume moves
                     ramp = np.linspace(g0, g, len(x) // cfg["ch"], endpoint=False).repeat(cfg["ch"])
                     y = x.astype(np.float64) * ramp
                 else:
                     y = x.astype(np.float64) * g
+                if voice is not None:
+                    k = len(x) // cfg["ch"]
+                    seg = voice[self.voice_pos:self.voice_pos + k]
+                    self.voice_pos += k
+                    if len(seg):
+                        vv = np.zeros(k)
+                        vv[:len(seg)] = seg
+                        y += np.repeat(vv, cfg["ch"]) * (full * (self.win_gain if cfg["exclusive"] else 1.0))
+                    if self.voice_pos >= len(voice):
+                        self.voice = None
+                        self.voice_done.set()
+                    if dt == "float32":
+                        y = np.clip(y, -1.0, 1.0)
                 if dt != "float32":
                     y += (np.random.random_sample(y.shape) - np.random.random_sample(y.shape))
                     y = np.clip(np.rint(y), -full - 1, full)
@@ -304,12 +357,22 @@ class Engine:
             raise sd.CallbackStop()
 
     def _open(self):
+        """A quarter of a second of buffer at the output: moving a window or a busy screen can delay
+        the callback for a moment without a gap in the sound (2026-12-19). "high" if the device refuses."""
         cfg = self.cfg
         extra = sd.WasapiSettings(exclusive=cfg["exclusive"])
-        self.stream = sd.RawOutputStream(samplerate=cfg["sr"], channels=cfg["ch"], dtype=cfg["dtype"],
-                                         device=cfg["dev"], extra_settings=extra, latency="high",
-                                         callback=self._callback, finished_callback=self._finished)
-        self.stream.start()
+        last = None
+        for latency in (OUT_LATENCY, "high"):
+            try:
+                self.stream = sd.RawOutputStream(samplerate=cfg["sr"], channels=cfg["ch"], dtype=cfg["dtype"],
+                                                 device=cfg["dev"], extra_settings=extra, latency=latency,
+                                                 callback=self._callback, finished_callback=self._finished)
+                self.stream.start()
+                return
+            except Exception as e:  # noqa: BLE001
+                last = e
+                self.stream = None
+        raise last
 
     def _finished(self):
         pass
@@ -463,6 +526,24 @@ class Engine:
                 ep = None
             time.sleep(0.08)
 
+    def say(self, mono, sr, timeout=120.0):
+        """Mixes a voice (float32 mono, -1..1) into the music while it plays, the music lowered,
+        and waits for the end. False when nothing plays (then the device is free for any other app)."""
+        cfg = self.cfg
+        if not (self.playing and cfg and self.stream):
+            return False
+        n = int(len(mono) * cfg["sr"] / sr)
+        v = np.interp(np.arange(n) * (sr / cfg["sr"]), np.arange(len(mono)), mono).astype(np.float32)
+        lead = np.zeros(int(cfg["sr"] * 0.25), np.float32)   # the music goes down first, then he speaks
+        self.voice_done.clear()
+        self.voice_pos = 0
+        self.voice = np.concatenate([lead, v, lead])
+        self.voice_done.wait(timeout + len(v) / cfg["sr"])
+        return True
+
+    def set_duck(self, level):
+        self.duck = max(0.0, min(1.0, float(level)))
+
     def set_gain(self, g):
         self.gain = max(0.0, min(1.0, float(g)))
 
@@ -510,7 +591,9 @@ class Engine:
                     "bitperfect": bool(cfg) and cfg.get("exclusive") and not cfg.get("resample") and not cfg.get("dsd")
                                   and self.gain == 1.0 and self.win_gain == 1.0,
                     "winvol": round(self.win_db, 1), "winmute": self.win_mute,
-                    "device": self.device, "exclusive_pref": self.exclusive}
+                    "device": self.device, "exclusive_pref": self.exclusive,
+                    "underruns": self.underruns, "mmcss": BOOST["mmcss"],
+                    "latency": round(self.stream.latency, 3) if self.stream else None}
 
     def spectrum(self):
         """Like an AnalyserNode: 2048 bytes of dB magnitudes (-100..-30 dB) and 2048 waveform floats."""

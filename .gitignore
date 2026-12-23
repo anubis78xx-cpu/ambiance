@@ -12,4 +12,5 @@ tmdb-key.js
 web/site/
 android/app/src/main/assets/config.json
 android/app/src/main/assets/update.json
+*.log
 *.json.bak
